@@ -1,5 +1,5 @@
 diff --git a/bdk-ffi/src/electrum.rs b/bdk-ffi/src/electrum.rs
-index 57288c1..a9d545d 100644
+index 57288c1..da55c6b 100644
 --- a/bdk-ffi/src/electrum.rs
 +++ b/bdk-ffi/src/electrum.rs
 @@ -24,7 +24,7 @@ use std::time::Duration;
@@ -11,16 +11,50 @@ index 57288c1..a9d545d 100644
  
  #[uniffi::export]
  impl ElectrumClient {
-@@ -57,7 +57,7 @@ impl ElectrumClient {
-         let inner_client =
-             bdk_electrum::electrum_client::Client::from_config(url.as_str(), config.build())?;
-         let client = BdkBdkElectrumClient::new(inner_client);
+@@ -41,23 +41,25 @@ impl ElectrumClient {
+         retry: Option<u8>,
+         validate_domain: bool,
+     ) -> Result<Self, ElectrumError> {
+-        let mut config = bdk_electrum::electrum_client::ConfigBuilder::new();
+-        config = config.validate_domain(validate_domain);
+-        if let Some(timeout) = timeout {
+-            config = config.timeout(Some(Duration::from_secs(timeout.into())));
+-        }
+-        if let Some(retry) = retry {
+-            config = config.retry(retry);
+-        }
+-        if let Some(socks5) = socks5 {
+-            config = config.socks5(Some(bdk_electrum::electrum_client::Socks5Config::new(
+-                socks5.as_str(),
+-            )));
+-        }
+-        let inner_client =
+-            bdk_electrum::electrum_client::Client::from_config(url.as_str(), config.build())?;
+-        let client = BdkBdkElectrumClient::new(inner_client);
 -        Ok(Self(client))
-+        Ok(Self(Arc::new(client)))
++        Self::open(url, socks5, timeout, retry, validate_domain)
++    }
++
++    /// Like `new`, but asynchronous: opening the connection (TCP, TLS, and the SOCKS5 proxy
++    /// when one is set) happens on a background thread, so the caller's thread is free while it
++    /// does. `new` opens it on the calling thread, which blocks the JavaScript thread for the
++    /// whole handshake.
++    #[uniffi::constructor(default(socks5 = None, timeout = None, retry = None, validate_domain = true))]
++    pub async fn connect(
++        url: String,
++        socks5: Option<String>,
++        timeout: Option<u8>,
++        retry: Option<u8>,
++        validate_domain: bool,
++    ) -> Result<Arc<Self>, ElectrumError> {
++        off_thread(move || {
++            Self::open(url, socks5, timeout, retry, validate_domain).map(Arc::new)
++        })
++        .await
      }
  
      /// Full scan the keychain scripts specified with the blockchain (via an Electrum client) and
-@@ -75,7 +75,7 @@ impl ElectrumClient {
+@@ -75,7 +77,7 @@ impl ElectrumClient {
      ///   `Wallet.calculate_fee` and `Wallet.calculate_fee_rate` will return a
      ///   `CalculateFeeError::MissingTxOut` error if those TxOuts are not present in the transaction
      ///   graph.
@@ -29,7 +63,7 @@ index 57288c1..a9d545d 100644
          &self,
          request: Arc<FullScanRequest>,
          stop_gap: u64,
-@@ -90,20 +90,28 @@ impl ElectrumClient {
+@@ -90,20 +92,28 @@ impl ElectrumClient {
              .take()
              .ok_or(ElectrumError::RequestAlreadyConsumed)?;
  
@@ -71,7 +105,7 @@ index 57288c1..a9d545d 100644
      }
  
      /// Sync a set of scripts with the blockchain (via an Electrum client) for the data specified and returns updates for bdk_chain data structures.
-@@ -121,7 +129,7 @@ impl ElectrumClient {
+@@ -121,7 +131,7 @@ impl ElectrumClient {
      ///
      /// If the scripts to sync are unknown, such as when restoring or importing a keychain that may
      /// include scripts that have been used, use full_scan with the keychain.
@@ -80,7 +114,7 @@ index 57288c1..a9d545d 100644
          &self,
          request: Arc<SyncRequest>,
          batch_size: u64,
-@@ -135,17 +143,24 @@ impl ElectrumClient {
+@@ -135,26 +145,40 @@ impl ElectrumClient {
              .take()
              .ok_or(ElectrumError::RequestAlreadyConsumed)?;
  
@@ -115,3 +149,99 @@ index 57288c1..a9d545d 100644
      }
  
      /// Broadcasts a transaction to the network.
+-    pub fn transaction_broadcast(&self, tx: &Transaction) -> Result<Arc<Txid>, ElectrumError> {
+-        let bdk_transaction: BdkTransaction = tx.into();
+-        self.0
+-            .transaction_broadcast(&bdk_transaction)
+-            .map_err(ElectrumError::from)
+-            .map(|txid| Arc::new(Txid(txid)))
++    pub async fn transaction_broadcast(
++        &self,
++        tx: Arc<Transaction>,
++    ) -> Result<Arc<Txid>, ElectrumError> {
++        let bdk_transaction: BdkTransaction = tx.as_ref().into();
++        let client = Arc::clone(&self.0);
++        off_thread(move || {
++            client
++                .transaction_broadcast(&bdk_transaction)
++                .map_err(ElectrumError::from)
++                .map(|txid| Arc::new(Txid(txid)))
++        })
++        .await
+     }
+ 
+     /// Fetch transaction of given `Txid`.
+@@ -194,12 +218,16 @@ impl ElectrumClient {
+     }
+ 
+     /// Subscribes to notifications for new block headers, by sending a blockchain.headers.subscribe call.
+-    pub fn block_headers_subscribe(&self) -> Result<HeaderNotification, ElectrumError> {
+-        self.0
+-            .inner
+-            .block_headers_subscribe()
+-            .map_err(ElectrumError::from)
+-            .map(HeaderNotification::from)
++    pub async fn block_headers_subscribe(&self) -> Result<HeaderNotification, ElectrumError> {
++        let client = Arc::clone(&self.0);
++        off_thread(move || {
++            client
++                .inner
++                .block_headers_subscribe()
++                .map_err(ElectrumError::from)
++                .map(HeaderNotification::from)
++        })
++        .await
+     }
+ 
+     /// Tries to pop one queued notification for a new block header that we might have received.
+@@ -231,6 +259,50 @@ impl ElectrumClient {
+     }
+ }
+ 
++impl ElectrumClient {
++    fn open(
++        url: String,
++        socks5: Option<String>,
++        timeout: Option<u8>,
++        retry: Option<u8>,
++        validate_domain: bool,
++    ) -> Result<Self, ElectrumError> {
++        let mut config = bdk_electrum::electrum_client::ConfigBuilder::new();
++        config = config.validate_domain(validate_domain);
++        if let Some(timeout) = timeout {
++            config = config.timeout(Some(Duration::from_secs(timeout.into())));
++        }
++        if let Some(retry) = retry {
++            config = config.retry(retry);
++        }
++        if let Some(socks5) = socks5 {
++            config = config.socks5(Some(bdk_electrum::electrum_client::Socks5Config::new(
++                socks5.as_str(),
++            )));
++        }
++        let inner_client =
++            bdk_electrum::electrum_client::Client::from_config(url.as_str(), config.build())?;
++        let client = BdkBdkElectrumClient::new(inner_client);
++        Ok(Self(Arc::new(client)))
++    }
++}
++
++/// Runs blocking network work on the Tokio blocking pool, off the caller's thread.
++async fn off_thread<T, F>(work: F) -> Result<T, ElectrumError>
++where
++    F: FnOnce() -> Result<T, ElectrumError> + Send + 'static,
++    T: Send + 'static,
++{
++    crate::run_async(async move {
++        tokio::task::spawn_blocking(work)
++            .await
++            .map_err(|e| ElectrumError::Message {
++                error_message: e.to_string(),
++            })?
++    })
++    .await
++}
++
+ /// Response to an ElectrumClient.server_features request.
+ #[derive(uniffi::Record)]
+ pub struct ServerFeaturesRes {

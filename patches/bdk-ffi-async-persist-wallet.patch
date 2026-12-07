@@ -1,0 +1,119 @@
+diff --git a/bdk-ffi/src/wallet.rs b/bdk-ffi/src/wallet.rs
+index 4af75cf..99e3e38 100644
+--- a/bdk-ffi/src/wallet.rs
++++ b/bdk-ffi/src/wallet.rs
+@@ -20,7 +20,7 @@ use bdk_wallet::keys::KeyMap;
+ use bdk_wallet::signer::SignOptions as BdkSignOptions;
+ use bdk_wallet::{
+     CreateParams as BdkCreateParams, LoadParams as BdkLoadParams, PersistedWallet,
+-    Wallet as BdkWallet,
++    Wallet as BdkWallet, WalletPersister,
+ };
+ 
+ use std::ops::DerefMut;
+@@ -1001,3 +1001,105 @@ impl Wallet {
+         self.inner_mutex.lock().expect("wallet")
+     }
+ }
++
++/// Asynchronous counterparts of the calls that touch the persister. Each one runs on a
++/// background thread, so the caller's thread is free while the database (or a custom
++/// `Persistence`) does its work. The synchronous versions run on the calling thread, which
++/// blocks the JavaScript thread for the whole read or write.
++#[uniffi::export]
++impl Wallet {
++    /// Like `new`, but asynchronous: building the wallet and writing it to the persister
++    /// happen on a background thread.
++    #[uniffi::constructor(default(lookahead = 25))]
++    pub async fn create_async(
++        descriptor: Arc<Descriptor>,
++        change_descriptor: Arc<Descriptor>,
++        network: Network,
++        persister: Arc<Persister>,
++        lookahead: u32,
++    ) -> Result<Arc<Self>, CreateWithPersistError> {
++        off_thread(
++            move || {
++                Self::new(descriptor, change_descriptor, network, persister, lookahead)
++                    .map(Arc::new)
++            },
++            |error_message| CreateWithPersistError::Persist { error_message },
++        )
++        .await
++    }
++
++    /// Like `load`, but asynchronous: reading the wallet from the persister happens on a
++    /// background thread.
++    #[uniffi::constructor(default(lookahead = 25))]
++    pub async fn load_async(
++        descriptor: Arc<Descriptor>,
++        change_descriptor: Arc<Descriptor>,
++        persister: Arc<Persister>,
++        lookahead: u32,
++    ) -> Result<Arc<Self>, LoadWithPersistError> {
++        off_thread(
++            move || Self::load(descriptor, change_descriptor, persister, lookahead).map(Arc::new),
++            |error_message| LoadWithPersistError::Persist { error_message },
++        )
++        .await
++    }
++
++    /// Like `persist`, but asynchronous: the staged changes are written on a background thread.
++    ///
++    /// Returns whether any new changes were persisted. If the persister errors, the staged
++    /// changes are kept.
++    ///
++    /// The wallet stays usable while the write is in progress: its lock is not held during the
++    /// write, so a custom `Persistence` implemented in JavaScript can run on the JavaScript
++    /// thread while other code calls into the wallet.
++    pub async fn persist_async(
++        self: Arc<Self>,
++        persister: Arc<Persister>,
++    ) -> Result<bool, PersistenceError> {
++        off_thread(
++            move || self.persist_staged_unlocked(&persister),
++            |error_message| PersistenceError::Reason { error_message },
++        )
++        .await
++    }
++}
++
++impl Wallet {
++    /// Persists a copy of the staged changes without holding the wallet lock during the write,
++    /// then clears the stage if nothing was staged in the meantime. If something was, the stage
++    /// is kept and written again next time, which is harmless: applying a changeset twice
++    /// gives the same result as applying it once.
++    fn persist_staged_unlocked(&self, persister: &Persister) -> Result<bool, PersistenceError> {
++        let Some(changeset) = self.get_wallet().staged().cloned() else {
++            return Ok(false);
++        };
++        {
++            let mut persist_lock = persister.inner.lock().unwrap();
++            <PersistenceType as WalletPersister>::persist(persist_lock.deref_mut(), &changeset)?;
++        }
++        let mut wallet = self.get_wallet();
++        if wallet.staged() == Some(&changeset) {
++            let _ = wallet.take_staged();
++        }
++        Ok(true)
++    }
++}
++
++/// Runs blocking persistence work on the Tokio blocking pool, off the caller's thread.
++async fn off_thread<T, E, F>(
++    work: F,
++    join_error: impl FnOnce(String) -> E + Send + 'static,
++) -> Result<T, E>
++where
++    F: FnOnce() -> Result<T, E> + Send + 'static,
++    T: Send + 'static,
++    E: Send + 'static,
++{
++    crate::run_async(async move {
++        match tokio::task::spawn_blocking(work).await {
++            Ok(result) => result,
++            Err(e) => Err(join_error(e.to_string())),
++        }
++    })
++    .await
++}

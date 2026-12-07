@@ -1,0 +1,48 @@
+diff --git a/bdk-ffi/src/tests/wallet.rs b/bdk-ffi/src/tests/wallet.rs
+index 970ae5a..a172272 100644
+--- a/bdk-ffi/src/tests/wallet.rs
++++ b/bdk-ffi/src/tests/wallet.rs
+@@ -499,3 +499,43 @@ fn test_load_from_two_path_descriptor_with_params() {
+         error => panic!("expected InvalidChangeSet error, got {:?}", error),
+     }
+ }
++
++#[test]
++fn test_async_create_persist_and_load() {
++    crate::RUNTIME.block_on(async {
++        let persister = Arc::new(Persister::new_in_memory().unwrap());
++        let wallet = Wallet::create_async(
++            external_descriptor(),
++            internal_descriptor(),
++            Network::Signet,
++            Arc::clone(&persister),
++            25,
++        )
++        .await
++        .unwrap();
++
++        wallet.reveal_next_address(KeychainKind::External);
++        wallet.reveal_next_address(KeychainKind::External);
++        assert!(Arc::clone(&wallet)
++            .persist_async(Arc::clone(&persister))
++            .await
++            .unwrap());
++        // The stage was cleared, so there is nothing left to write.
++        assert!(wallet.staged().is_none());
++        assert!(!Arc::clone(&wallet)
++            .persist_async(Arc::clone(&persister))
++            .await
++            .unwrap());
++
++        let loaded = Wallet::load_async(
++            external_descriptor(),
++            internal_descriptor(),
++            Arc::clone(&persister),
++            25,
++        )
++        .await
++        .unwrap();
++        assert_eq!(loaded.network(), Network::Signet);
++        assert_eq!(loaded.derivation_index(KeychainKind::External), Some(1));
++    });
++}

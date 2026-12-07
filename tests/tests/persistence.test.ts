@@ -58,5 +58,33 @@ export function runPersistenceTests() {
         await cleanupDatabaseFiles([dbPath]);
       }
     });
+
+    it('should load and persist asynchronously off the JS thread', async () => {
+      const dbPath = await copyDatabaseFromAssets('persistence_test_db.sqlite3');
+
+      try {
+        const connection = Persister.newSqlite(dbPath);
+        const wallet = await Wallet.loadAsync(
+          descriptor,
+          changeDescriptor,
+          connection
+        );
+        const addressInfo = wallet.revealNextAddress(KeychainKind.External);
+        expect(addressInfo.index).toBe(7);
+
+        expect(await wallet.persistAsync(connection)).toBe(true);
+        expect(await wallet.persistAsync(connection)).toBe(false);
+
+        const reloaded = await Wallet.loadAsync(
+          descriptor,
+          changeDescriptor,
+          connection
+        );
+        expect(reloaded.derivationIndex(KeychainKind.External)).toBe(7);
+      } finally {
+        // Clean up
+        await cleanupDatabaseFiles([dbPath]);
+      }
+    });
   });
 }
